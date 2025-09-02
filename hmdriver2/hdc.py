@@ -1,14 +1,12 @@
 # -*- coding: utf-8 -*-
-
-import tempfile
 import json
+import tempfile
+import os
 import uuid
 import shlex
 import re
 import subprocess
-from typing import Union, List, Dict, Tuple
-
-from . import logger
+from typing import Union, List, Tuple, Dict
 from .utils import FreePort
 from .proto import CommandResult, KeyCode
 from .exception import HdcError, DeviceNotFoundError
@@ -17,19 +15,20 @@ from .exception import HdcError, DeviceNotFoundError
 def _execute_command(cmdargs: Union[str, List[str]]) -> CommandResult:
     if isinstance(cmdargs, (list, tuple)):
         cmdline: str = ' '.join(list(map(shlex.quote, cmdargs)))
-    elif isinstance(cmdargs, str):
+    else:
         cmdline = cmdargs
 
-    logger.debug(cmdline)
     try:
-        process = subprocess.Popen(cmdline, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, shell=True)
+        process = subprocess.Popen(cmdline,
+                                   stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE,
+                                   shell=True)
         output, error = process.communicate()
         output = output.decode('utf-8')
         error = error.decode('utf-8')
         exit_code = process.returncode
 
-        if output.lower().__contains__('error:'):
+        if 'error:' in output.lower() or '[fail]' in output.lower():
             return CommandResult("", output, -1)
 
         return CommandResult(output, error, exit_code)
@@ -37,9 +36,21 @@ def _execute_command(cmdargs: Union[str, List[str]]) -> CommandResult:
         return CommandResult("", str(e), -1)
 
 
+def _build_hdc_prefix() -> str:
+    """
+    Construct the hdc command prefix based on environment variables.
+    """
+    host = os.getenv("HDC_SERVER_HOST")
+    port = os.getenv("HDC_SERVER_PORT")
+    if host and port:
+        return f"hdc -s {host}:{port}"
+    return "hdc"
+
+
 def list_devices() -> List[str]:
     devices = []
-    result = _execute_command('hdc list targets')
+    hdc_prefix = _build_hdc_prefix()
+    result = _execute_command(f"{hdc_prefix} list targets")
     if result.exit_code == 0 and result.output:
         lines = result.output.strip().split('\n')
         for line in lines:
@@ -56,6 +67,8 @@ def list_devices() -> List[str]:
 class HdcWrapper:
     def __init__(self, serial: str) -> None:
         self.serial = serial
+        self.hdc_prefix = _build_hdc_prefix()
+
         if not self.is_online():
             raise DeviceNotFoundError(f"Device [{self.serial}] not found")
 
@@ -63,55 +76,63 @@ class HdcWrapper:
         _serials = list_devices()
         return True if self.serial in _serials else False
 
-    def forward_port(self, rport: int) -> int:
-        lport: int = FreePort().get()
-        result = _execute_command(f"hdc -t {self.serial} fport tcp:{lport} tcp:{rport}")
+    def forward_port(self, r_port: int) -> int:
+        l_port: int = FreePort().get()
+        result = _execute_command(f"{self.hdc_prefix} -t {self.serial} fport tcp:{l_port} tcp:{r_port}")
         if result.exit_code != 0:
             raise HdcError("HDC forward port error", result.error)
-        return lport
+        return l_port
 
-    def rm_forward(self, lport: int, rport: int) -> int:
-        result = _execute_command(f"hdc -t {self.serial} fport rm tcp:{lport} tcp:{rport}")
+    def rm_forward(self, l_port: int, r_port: int) -> int:
+        result = _execute_command(f"{self.hdc_prefix} -t {self.serial} fport rm tcp:{l_port} tcp:{r_port}")
         if result.exit_code != 0:
             raise HdcError("HDC rm forward error", result.error)
-        return lport
+        return l_port
 
     def list_fport(self) -> List:
         """
         eg.['tcp:10001 tcp:8012', 'tcp:10255 tcp:8012']
         """
-        result = _execute_command(f"hdc -t {self.serial} fport ls")
+        result = _execute_command(f"{self.hdc_prefix} -t {self.serial} fport ls")
         if result.exit_code != 0:
             raise HdcError("HDC forward list error", result.error)
         pattern = re.compile(r"tcp:\d+ tcp:\d+")
         return pattern.findall(result.output)
 
     def send_file(self, lpath: str, rpath: str):
-        result = _execute_command(f"hdc -t {self.serial} file send {lpath} {rpath}")
+        result = _execute_command(f"{self.hdc_prefix} -t {self.serial} file send {lpath} {rpath}")
         if result.exit_code != 0:
             raise HdcError("HDC send file error", result.error)
         return result
 
     def recv_file(self, rpath: str, lpath: str):
-        result = _execute_command(f"hdc -t {self.serial} file recv {rpath} {lpath}")
+        result = _execute_command(f"{self.hdc_prefix} -t {self.serial} file recv {rpath} {lpath}")
         if result.exit_code != 0:
             raise HdcError("HDC receive file error", result.error)
         return result
 
     def shell(self, cmd: str, error_raise=True) -> CommandResult:
-        result = _execute_command(f"hdc -t {self.serial} shell {cmd}")
+        # ensure the command is wrapped in double quotes
+        if cmd[0] != '\"':
+            cmd = "\"" + cmd
+        if cmd[-1] != '\"':
+            cmd += '\"'
+        result = _execute_command(f"{self.hdc_prefix} -t {self.serial} shell {cmd}")
         if result.exit_code != 0 and error_raise:
             raise HdcError("HDC shell error", f"{cmd}\n{result.output}\n{result.error}")
         return result
 
     def uninstall(self, bundlename: str):
-        result = _execute_command(f"hdc -t {self.serial} uninstall {bundlename}")
+        result = _execute_command(f"{self.hdc_prefix} -t {self.serial} uninstall {bundlename}")
         if result.exit_code != 0:
             raise HdcError("HDC uninstall error", result.output)
         return result
 
     def install(self, apkpath: str):
-        result = _execute_command(f"hdc -t {self.serial} install '{apkpath}'")
+        # Ensure the path is properly quoted for Windows
+        quoted_path = f'"{apkpath}"'
+
+        result = _execute_command(f"{self.hdc_prefix} -t {self.serial} install {quoted_path}")
         if result.exit_code != 0:
             raise HdcError("HDC install error", result.error)
         return result
@@ -125,10 +146,10 @@ class HdcWrapper:
         data = self.shell("bm dump -a").output
         return True if package_name in data else False
 
-    def start_app(self, package_name: str, ability_name: str):
+    def app_start(self, package_name: str, ability_name: str):
         return self.shell(f"aa start -a {ability_name} -b {package_name}")
 
-    def stop_app(self, package_name: str):
+    def app_stop(self, package_name: str):
         return self.shell(f"aa force-stop {package_name}")
 
     def current_app(self) -> Tuple[str, str]:
@@ -140,23 +161,23 @@ class HdcWrapper:
                              If no foreground application is found, returns (None, None).
         """
 
-        def __extract_info(output: str):
-            results = []
+        def __extract_info(_output: str):
+            _results = []
 
-            mission_blocks = re.findall(r'Mission ID #[\s\S]*?isKeepAlive: false\s*}', output)
+            mission_blocks = re.findall(r'Mission ID #[\s\S]*?isKeepAlive: false\s*}', _output)
             if not mission_blocks:
-                return results
+                return _results
 
             for block in mission_blocks:
                 if 'state #FOREGROUND' in block:
-                    bundle_name_match = re.search(r'bundle name \[(.*?)\]', block)
-                    main_name_match = re.search(r'main name \[(.*?)\]', block)
+                    bundle_name_match = re.search(r'bundle name \[(.*?)\\]', block)
+                    main_name_match = re.search(r'main name \[(.*?)\\]', block)
                     if bundle_name_match and main_name_match:
                         package_name = bundle_name_match.group(1)
                         page_name = main_name_match.group(1)
-                        results.append((package_name, page_name))
+                        _results.append((package_name, page_name))
 
-            return results
+            return _results
 
         data: CommandResult = self.shell("aa dump -l")
         output = data.output
@@ -215,8 +236,8 @@ class HdcWrapper:
         if match:
             w = int(match.group(1))
             h = int(match.group(2))
-            return (w, h)
-        return (0, 0)
+            return w, h
+        return 0, 0
 
     def send_key(self, key_code: Union[KeyCode, int]) -> None:
         if isinstance(key_code, KeyCode):
@@ -229,7 +250,8 @@ class HdcWrapper:
         self.shell(f"uitest uiInput keyEvent {key_code}")
 
     def tap(self, x: int, y: int) -> None:
-        self.shell(f"uitest uiInput click {x} {y}")
+        # 点击用这个方法，速度更快 参考文档 https://gitee.com/openharmony/docs/blob/master/zh-cn/application-dev/dfx/uinput.md
+        self.shell(f"uinput -T -c {x} {y}")
 
     def swipe(self, x1, y1, x2, y2, speed=1000):
         self.shell(f"uitest uiInput swipe {x1} {y1} {x2} {y2} {speed}")
@@ -254,10 +276,9 @@ class HdcWrapper:
             self.recv_file(_tmp_path, path)
 
             try:
-                with open(path, 'r') as file:
+                with open(path, 'r', encoding='utf8') as file:
                     data = json.load(file)
             except Exception as e:
-                logger.error(f"Error loading JSON file: {e}")
                 data = {}
 
             return data

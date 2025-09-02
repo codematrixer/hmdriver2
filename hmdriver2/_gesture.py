@@ -2,7 +2,6 @@
 
 import math
 from typing import List, Union
-from . import logger
 from .utils import delay
 from .driver import Driver
 from .proto import HypiumResponse, Point
@@ -95,7 +94,6 @@ class _Gesture:
         """
         Execute the gesture action.
         """
-        logger.info(f">>>Gesture steps: {self.steps}")
         total_points = self._calculate_total_points()
 
         pointer_matrix = self._create_pointer_matrix(total_points)
@@ -140,7 +138,7 @@ class _Gesture:
             step_type (str): Type of step ("start", "move", or "pause").
             interval (float): Interval duration in seconds.
         """
-        point: Point = self.d._to_abs_pos(x, y)
+        point: Point = self.d.to_abs_pos(x, y)
         step = GestureStep(point.to_tuple(), step_type, interval)
         self.steps.append(step)
 

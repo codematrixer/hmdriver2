@@ -1,7 +1,5 @@
 # -*- coding: utf-8 -*-
-
 from typing import Union, Tuple
-
 from .driver import Driver
 from .proto import SwipeDirection
 
@@ -77,8 +75,8 @@ class SwipeExt(object):
             raise ValueError("Box coordinates must satisfy x1 < x2 and y1 < y2.")
 
         from .driver import Point
-        p1: Point = self._d._to_abs_pos(x1, y1)
-        p2: Point = self._d._to_abs_pos(x2, y2)
+        p1: Point = self._d.to_abs_pos(x1, y1)
+        p2: Point = self._d.to_abs_pos(x2, y2)
         x1, y1, x2, y2 = p1.x, p1.y, p2.x, p2.y
 
         return x1, y1, x2, y2

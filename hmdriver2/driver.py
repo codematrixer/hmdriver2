@@ -1,80 +1,133 @@
 # -*- coding: utf-8 -*-
-
 import json
+import time
 import uuid
-import re
-from typing import Type, Any, Tuple, Dict, Union, List
-from functools import cached_property  # python3.8+
-
-from . import logger
+import atexit
+from typing import Type, Tuple, Dict, Union, List, Optional
+from functools import cached_property
+from weakref import WeakValueDictionary
 from .utils import delay
 from ._client import HmClient
 from ._uiobject import UiObject
+from .hdc import list_devices
+from .exception import DeviceNotFoundError
 from .proto import HypiumResponse, KeyCode, Point, DisplayRotation, DeviceInfo, CommandResult
 
 
 class Driver:
-    _instance: Dict = {}
+    _instance: Dict[str, "Driver"] = WeakValueDictionary()  # 改用弱引用字典
+    _cleanup_registered = False
 
-    def __init__(self, serial: str):
-        self.serial = serial
-        self._client = HmClient(self.serial)
-        self.hdc = self._client.hdc
-
-        self._init_hmclient()
-
-    def __new__(cls: Type[Any], serial: str) -> Any:
+    def __new__(cls: Type["Driver"], serial: Optional[str] = None) -> "Driver":
         """
-        Ensure that only one instance of Driver exists per device serial number.
+        Ensure that only one instance of Driver exists per serial.
+        If serial is None, use the first serial from list_devices().
         """
+        serial = cls._prepare_serial(serial)
+
         if serial not in cls._instance:
-            cls._instance[serial] = super().__new__(cls)
+            instance = super().__new__(cls)
+            cls._instance[serial] = instance
+            instance._serial_for_init = serial  # 临时存储serial用于初始化
+
+            # 注册全局清理（仅第一次）
+            if not cls._cleanup_registered:
+                atexit.register(cls._global_cleanup)
+                cls._cleanup_registered = True
+
         return cls._instance[serial]
 
-    def __call__(self, **kwargs) -> UiObject:
+    def __init__(self, serial: Optional[str] = None):
+        """Initialize only once per instance."""
+        if hasattr(self, "_initialized"):
+            return
 
+        serial = getattr(self, "_serial_for_init", serial)
+        if serial is None:
+            raise ValueError("Serial number is required for initialization.")
+
+        self.serial = serial
+        print("开始启动", time.time())
+        self._client = HmClient(self.serial)
+        self._client.start()
+        print("启动成功", time.time())
+        self.hdc = self._client.hdc
+        self._initialized = True
+        del self._serial_for_init
+
+    @classmethod
+    def _global_cleanup(cls):
+        """Safe cleanup during program exit."""
+        for serial, instance in list(cls._instance.items()):
+            instance.close()
+            del cls._instance[serial]
+
+    def close(self):
+        """Explicit resource release."""
+        if hasattr(self, "_client") and self._client:
+            self._client.release()
+            self._client = None
+
+    def __call__(self, **kwargs) -> UiObject:
         return UiObject(self._client, **kwargs)
 
-    def __del__(self):
-        if hasattr(self, '_client') and self._client:
-            self._client.release()
-
-    def _init_hmclient(self):
-        self._client.start()
-
-    def _invoke(self, api: str, args: List = []) -> HypiumResponse:
+    def _invoke(self, api: str, args=None) -> HypiumResponse:
+        if args is None:
+            args = []
         return self._client.invoke(api, this="Driver#0", args=args)
 
-    @delay
-    def start_app(self, package_name: str, page_name: str = "MainAbility"):
-        self.hdc.start_app(package_name, page_name)
+    @classmethod
+    def _prepare_serial(cls, serial: Optional[str]) -> str:
+        """Validate device serial or auto-select first available."""
+        devices = list_devices()
+        if not devices:
+            raise DeviceNotFoundError("No devices found.")
 
-    def force_start_app(self, package_name: str, page_name: str = "MainAbility"):
+        if serial is None:
+            return devices[0]
+        if serial not in devices:
+            raise DeviceNotFoundError(f"Device [{serial}] not found")
+        return serial
+
+    def app_start(self, package_name: str, page_name: Optional[str] = None):
+        """
+        Start an application on the device.
+        If the `package_name` is empty, it will retrieve main ability using `get_app_main_ability`.
+
+        Args:
+            package_name (str): The package name of the application.
+            page_name (Optional[str]): Ability Name within the application to start.
+        """
+        if not page_name:
+            page_name = self.get_app_main_ability(package_name).get('name', 'MainAbility')
+        self._client.hdc.app_start(package_name, page_name)
+
+    def force_app_start(self, package_name: str, page_name: Optional[str] = None):
         self.go_home()
-        self.stop_app(package_name)
-        self.start_app(package_name, page_name)
+        self.app_stop(package_name)
+        self.app_start(package_name, page_name)
 
-    def stop_app(self, package_name: str):
-        self.hdc.stop_app(package_name)
+    def app_stop(self, package_name: str):
+        self._client.hdc.app_stop(package_name)
 
     def clear_app(self, package_name: str):
         """
         Clear the application's cache and data.
         """
-        self.hdc.shell(f"bm clean -n {package_name} -c")  # clear cache
-        self.hdc.shell(f"bm clean -n {package_name} -d")  # clear data
+        self._client.hdc.shell(f"bm clean -n {package_name} -c")  # clear cache
+        self._client.hdc.shell(f"bm clean -n {package_name} -d")  # clear data
 
     def install_app(self, apk_path: str):
-        self.hdc.install(apk_path)
+        self._client.hdc.install(apk_path)
 
     def uninstall_app(self, package_name: str):
-        self.hdc.uninstall(package_name)
+        self._client.hdc.uninstall(package_name)
 
     def list_apps(self) -> List:
-        return self.hdc.list_apps()
+        return self._client.hdc.list_apps()
 
     def has_app(self, package_name: str) -> bool:
-        return self.hdc.has_app(package_name)
+        return self._client.hdc.has_app(package_name)
 
     def current_app(self) -> Tuple[str, str]:
         """
@@ -85,7 +138,7 @@ class Driver:
                              If no foreground application is found, returns (None, None).
         """
 
-        return self.hdc.current_app()
+        return self._client.hdc.current_app()
 
     def get_app_info(self, package_name: str) -> Dict:
         """
@@ -99,7 +152,7 @@ class Driver:
                   an empty dictionary is returned.
         """
         app_info = {}
-        data: CommandResult = self.hdc.shell(f"bm dump -n {package_name}")
+        data: CommandResult = self._client.hdc.shell(f"bm dump -n {package_name}")
         output = data.output
         try:
             json_start = output.find("{")
@@ -108,12 +161,76 @@ class Driver:
 
             app_info = json.loads(json_output)
         except Exception as e:
-            logger.error(f"An error occurred:{e}")
+            print(f"An error occurred:{e}")
         return app_info
+
+    def get_app_abilities(self, package_name: str) -> List[Dict]:
+        """
+        Get the abilities of an application.
+
+        Args:
+            package_name (str): The package name of the application.
+
+        Returns:
+            List[Dict]: A list of dictionaries containing the abilities of the application.
+        """
+        result = []
+        app_info = self.get_app_info(package_name)
+        hap_module_infos = app_info.get("hapModuleInfos")
+        main_entry = app_info.get("mainEntry")
+        for hap_module_info in hap_module_infos:
+            # 尝试读取moduleInfo
+            try:
+                ability_infos = hap_module_info.get("abilityInfos")
+                module_main = hap_module_info["mainAbility"]
+            except Exception as e:
+                print(f"解析模块信息项失败, {repr(e)}")
+                continue
+            # 尝试读取abilityInfo
+            for ability_info in ability_infos:
+                try:
+                    is_launcher_ability = False
+                    skills = ability_info['skills']
+                    if len(skills) > 0 or "action.system.home" in skills[0]["actions"]:
+                        is_launcher_ability = True
+                    icon_ability_info = {
+                        "name": ability_info["name"],
+                        "moduleName": ability_info["moduleName"],
+                        "moduleMainAbility": module_main,
+                        "mainModule": main_entry,
+                        "isLauncherAbility": is_launcher_ability
+                    }
+                    result.append(icon_ability_info)
+                except Exception as e:
+                    print(f"解析ability_info项失败, {repr(e)}")
+                    continue
+        return result
+
+    def get_app_main_ability(self, package_name: str) -> Dict:
+        """
+        Get the main ability of an application.
+
+        Args:
+            package_name (str): The package name of the application to retrieve information for.
+
+        Returns:
+            Dict: A dictionary containing the main ability of the application.
+
+        """
+        if not (abilities := self.get_app_abilities(package_name)):
+            return {}
+        for item in abilities:
+            score = 0
+            if (name := item["name"]) and name == item["moduleMainAbility"]:
+                score += 1
+            if (module_name := item["moduleName"]) and module_name == item["mainModule"]:
+                score += 1
+            item["score"] = score
+        abilities.sort(key=lambda x: (not x["isLauncherAbility"], -x["score"]))
+        return abilities[0]
 
     @cached_property
     def toast_watcher(self):
-
         obj = self
 
         class _Watcher:
@@ -122,7 +239,7 @@ class Driver:
                 resp: HypiumResponse = obj._invoke(api, args=["toastShow"])
                 return resp.result
 
-            def get_toast(self, timeout: int = 3) -> str:
+            def get_toast(self, timeout: int = 3) -> Union[str, None]:
                 api = "Driver.getRecentUiEvent"
                 resp: HypiumResponse = obj._invoke(api, args=[timeout])
                 if resp.result:
@@ -131,23 +248,20 @@ class Driver:
 
         return _Watcher()
 
-    @delay
     def go_back(self):
-        self.hdc.send_key(KeyCode.BACK)
+        self._client.hdc.send_key(KeyCode.BACK)
 
-    @delay
     def go_home(self):
-        self.hdc.send_key(KeyCode.HOME)
+        self._client.hdc.send_key(KeyCode.HOME)
 
-    @delay
     def press_key(self, key_code: Union[KeyCode, int]):
-        self.hdc.send_key(key_code)
+        self._client.hdc.send_key(key_code)
 
     def screen_on(self):
-        self.hdc.wakeup()
+        self._client.hdc.wakeup()
 
     def screen_off(self):
-        self.hdc.wakeup()
+        self._client.hdc.wakeup()
         self.press_key(KeyCode.POWER)
 
     @delay
@@ -158,6 +272,12 @@ class Driver:
 
     @cached_property
     def display_size(self) -> Tuple[int, int]:
+        api = "Driver.getDisplaySize"
+        resp: HypiumResponse = self._invoke(api)
+        w, h = resp.result.get("x"), resp.result.get("y")
+        return w, h
+
+    def window_size(self) -> Tuple[int, int]:
         api = "Driver.getDisplaySize"
         resp: HypiumResponse = self._invoke(api)
         w, h = resp.result.get("x"), resp.result.get("y")
@@ -174,7 +294,7 @@ class Driver:
         Sets the display rotation to the specified orientation.
 
         Args:
-            rotation (DisplayRotation): The desired display rotation. This should be an instance of the DisplayRotation enum.
+            rotation (DisplayRotation): display rotation.
         """
         api = "Driver.setDisplayRotation"
         self._invoke(api, args=[rotation.value])
@@ -187,7 +307,7 @@ class Driver:
         Returns:
             DeviceInfo: An object containing various properties of the device.
         """
-        hdc = self.hdc
+        hdc = self._client.hdc
         return DeviceInfo(
             productName=hdc.product_name(),
             model=hdc.model(),
@@ -203,10 +323,10 @@ class Driver:
     def open_url(self, url: str, system_browser: bool = True):
         if system_browser:
             # Use the system browser
-            self.hdc.shell(f"aa start -A ohos.want.action.viewData -e entity.system.browsable -U {url}")
+            self._client.hdc.shell(f"aa start -A ohos.want.action.viewData -e entity.system.browsable -U {url}")
         else:
             # Default method
-            self.hdc.shell(f"aa start -U {url}")
+            self._client.hdc.shell(f"aa start -U {url}")
 
     def pull_file(self, rpath: str, lpath: str):
         """
@@ -216,7 +336,7 @@ class Driver:
             rpath (str): The remote path of the file on the device.
             lpath (str): The local path where the file should be saved.
         """
-        self.hdc.recv_file(rpath, lpath)
+        self._client.hdc.recv_file(rpath, lpath)
 
     def push_file(self, lpath: str, rpath: str):
         """
@@ -226,7 +346,7 @@ class Driver:
             lpath (str): The local path of the file.
             rpath (str): The remote path where the file should be saved on the device.
         """
-        self.hdc.send_file(lpath, rpath)
+        self._client.hdc.send_file(lpath, rpath)
 
     def screenshot(self, path: str) -> str:
         """
@@ -246,9 +366,9 @@ class Driver:
         return path
 
     def shell(self, cmd) -> CommandResult:
-        return self.hdc.shell(cmd)
+        return self._client.hdc.shell(cmd)
 
-    def _to_abs_pos(self, x: Union[int, float], y: Union[int, float]) -> Point:
+    def to_abs_pos(self, x: Union[int, float], y: Union[int, float]) -> Point:
         """
         Convert percentages to absolute screen coordinates.
 
@@ -270,27 +390,23 @@ class Driver:
             y = int(h * y)
         return Point(int(x), int(y))
 
-    @delay
     def click(self, x: Union[int, float], y: Union[int, float]):
+        # todo 使用hdc自带的uinput命令点击速度更快
+        self._client.hdc.tap(x, y)
+        # point = self.to_abs_pos(x, y)
+        # api = "Driver.click"
+        # self._invoke(api, args=[point.x, point.y])
 
-        # self.hdc.tap(point.x, point.y)
-        point = self._to_abs_pos(x, y)
-        api = "Driver.click"
-        self._invoke(api, args=[point.x, point.y])
-
-    @delay
     def double_click(self, x: Union[int, float], y: Union[int, float]):
-        point = self._to_abs_pos(x, y)
+        point = self.to_abs_pos(x, y)
         api = "Driver.doubleClick"
         self._invoke(api, args=[point.x, point.y])
 
-    @delay
     def long_click(self, x: Union[int, float], y: Union[int, float]):
-        point = self._to_abs_pos(x, y)
+        point = self.to_abs_pos(x, y)
         api = "Driver.longClick"
         self._invoke(api, args=[point.x, point.y])
 
-    @delay
     def swipe(self, x1, y1, x2, y2, speed=2000):
         """
         Perform a swipe action on the device screen.
@@ -300,14 +416,13 @@ class Driver:
             y1 (float): The start Y coordinate as a percentage or absolute value.
             x2 (float): The end X coordinate as a percentage or absolute value.
             y2 (float): The end Y coordinate as a percentage or absolute value.
-            speed (int, optional): The swipe speed in pixels per second. Default is 2000. Range: 200-40000. If not within the range, set to default value of 2000.
+            speed (int, optional): The swipe speed in pixels per second. Default is 2000. Range: 200-40000,
+            If not within the range, set to default value of 2000.
         """
-
-        point1 = self._to_abs_pos(x1, y1)
-        point2 = self._to_abs_pos(x2, y2)
+        point1 = self.to_abs_pos(x1, y1)
+        point2 = self.to_abs_pos(x2, y2)
 
         if speed < 200 or speed > 40000:
-            logger.warning("`speed` is not in the range[200-40000], Set to default value of 2000.")
             speed = 2000
 
         api = "Driver.swipe"
@@ -322,37 +437,40 @@ class Driver:
         from ._swipe import SwipeExt
         return SwipeExt(self)
 
-    @delay
     def input_text(self, text: str):
         """
-        Inputs text into the currently focused input field.
+        在当前焦点输入框中输入文本
 
-        Note: The input field must have focus before calling this method.
+        注意：调用此方法前，输入框必须已获得焦点
 
         Args:
-            text (str): input value
+            text: 要输入的文本
+
+        Returns:
+            HypiumResponse: API 调用响应
         """
         return self._invoke("Driver.inputText", args=[{"x": 1, "y": 1}, text])
 
-    def dump_hierarchy(self) -> Dict:
+    def dump_hierarchy(self) -> Union[dict, None]:
         """
-        Dump the UI hierarchy of the device screen.
+        导出界面层次结构
 
         Returns:
-            Dict: The dumped UI hierarchy as a dictionary.
+            str: 界面层次结构的 JSON 字符串
         """
-        # return self._client.invoke_captures("captureLayout").result
-        return self.hdc.dump_hierarchy()
+        # 环形缓冲区要设置大一些，才能获取到消息头和尾部。完美解决
+        result = self._client.invoke_captures("captureLayout")
+        if result:
+            xml_result = result.result
+            if isinstance(xml_result, dict):
+                return xml_result
+            return json.loads(xml_result)
+        return None
 
     @cached_property
     def gesture(self):
         from ._gesture import _Gesture
         return _Gesture(self)
-
-    @cached_property
-    def screenrecord(self):
-        from ._screenrecord import RecordClient
-        return RecordClient(self.serial, self)
 
     def _invalidate_cache(self, attribute_name):
         """

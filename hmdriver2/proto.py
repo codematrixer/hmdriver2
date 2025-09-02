@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-
 import json
 from enum import Enum
-from typing import Union, List
+from typing import Union, Dict, List
 from dataclasses import dataclass, asdict
 
 
@@ -35,12 +34,12 @@ class DisplayRotation(int, Enum):
 
 
 class AppState:
-    INIT = 0        # 初始化状态，应用正在初始化
-    READY = 1       # 就绪状态，应用已初始化完毕
+    INIT = 0  # 初始化状态，应用正在初始化
+    READY = 1  # 就绪状态，应用已初始化完毕
     FOREGROUND = 2  # 前台状态，应用位于前台
-    FOCUS = 3       # 获焦状态。（预留状态，当前暂不支持）
+    FOCUS = 3  # 获焦状态。（预留状态，当前暂不支持）
     BACKGROUND = 4  # 后台状态，应用位于后台
-    EXIT = 5        # 退出状态，应用已退出
+    EXIT = 5  # 退出状态，应用已退出
 
 
 @dataclass
@@ -64,8 +63,9 @@ class HypiumResponse:
     {"result":null,"exception":"Can not connect to AAMS, RET_ERR_CONNECTION_EXIST"}
     {"exception":{"code":401,"message":"(PreProcessing: APiCallInfoChecker)Illegal argument count"}}
     """
-    result: Union[List, bool, str, None] = None
-    exception: Union[List, bool, str, None] = None
+    result: Union[List, Dict, bool, str, None] = None
+    exception: Union[List, Dict, bool, str, None] = None
+    pts:Union[List, Dict, bool, str, None] = None
 
 
 @dataclass
@@ -75,7 +75,7 @@ class ByData:
 
 @dataclass
 class DriverData:
-    value: str   # "Driver#0"
+    value: str  # "Driver#0"
 
 
 @dataclass
@@ -85,8 +85,13 @@ class ComponentData:
 
 @dataclass
 class Point:
-    x: int
-    y: int
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+    def __iter__(self):
+        yield self.x
+        yield self.y
 
     def to_tuple(self):
         return self.x, self.y
@@ -100,14 +105,21 @@ class Point:
 
 @dataclass
 class Bounds:
-    left: int
-    top: int
-    right: int
-    bottom: int
+
+    def __init__(self, left, top, right, bottom):
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+
+    def __iter__(self):
+        yield self.left
+        yield self.top
+        yield self.right
+        yield self.bottom
 
     def get_center(self) -> Point:
-        return Point(int((self.left + self.right) / 2),
-                     int((self.top + self.bottom) / 2))
+        return Point(int((self.left + self.right) / 2), int((self.top + self.bottom) / 2))
 
 
 @dataclass
@@ -126,7 +138,7 @@ class ElementInfo:
     isLongClickable: bool
     isScrollable: bool
     bounds: Bounds
-    boundsCenter: Point
+    boundsCenter: Union[Point, None] = None
 
     def __str__(self) -> str:
         return json.dumps(asdict(self), indent=4)
