@@ -71,7 +71,6 @@ class Driver:
         self.hdc = self._client.hdc
         self._init_hmclient()
         self._initialized = True  # 标记实例已初始化
-        self._closed = False  # 标记实例未关闭
         del self._serial_for_init  # 清理临时属性
 
     @classmethod
@@ -129,64 +128,10 @@ class Driver:
     def __del__(self):
         """
         析构函数，清理资源
-        
-        自动调用 close() 方法释放资源
         """
-        try:
-            self.close()
-        except Exception:
-            pass  # 析构函数中忽略所有异常
-
-    def __enter__(self):
-        """上下文管理器进入"""
-        return self
-    
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        """上下文管理器退出时自动清理资源"""
-        self.close()
-        return False  # 不抑制异常
-
-    def close(self) -> None:
-        """
-        手动释放 Driver 资源
-        
-        主动关闭连接、清理端口转发和缓存。
-        建议在使用完毕后手动调用此方法，而不仅依赖析构函数。
-        此方法可以安全地重复调用。
-        
-        Examples:
-            d = Driver()
-            # ... 使用 Driver
-            d.close()  # 主动释放资源
-        """
-        # 防止重复调用
-        if getattr(self, '_closed', False):
-            return
-            
-        logger.info(f"关闭 Driver [{getattr(self, 'serial', 'unknown')}]")
-        
-        try:
-            # 清理 WebDriver 缓存
-            self.clear_webdriver_cache()
-        except Exception as e:
-            logger.warning(f"清理 WebDriver 缓存时出错: {e}")
-        
-        try:
-            # 释放客户端资源（包括端口转发）
-            if hasattr(self, '_client') and self._client:
-                self._client.release()
-        except Exception as e:
-            logger.warning(f"释放客户端资源时出错: {e}")
-        
-        # 从实例缓存中移除当前实例
-        try:
-            if hasattr(self, 'serial') and self.serial in Driver._instance:
-                del Driver._instance[self.serial]
-        except Exception as e:
-            logger.warning(f"清理实例缓存时出错: {e}")
-        
-        # 标记为已关闭
-        self._closed = True
+        Driver._instance.clear()
+        if hasattr(self, '_client') and self._client:
+            self._client.release()
 
     def _init_hmclient(self):
         """初始化 HmClient 连接"""
@@ -798,66 +743,3 @@ class Driver:
         """
         from ._xpath import _XPath
         return _XPath(self)
-
-    def webdriver(self, chromedriver_port: int = 9515):
-        """
-        获取 WebDriver 管理器
-        
-        用于连接和管理应用的 WebView
-        
-        Args:
-            chromedriver_port: ChromeDriver 服务端口，默认 9515
-        
-        用法示例:
-        # 使用默认端口连接
-        webdriver_mgr = d.webdriver()
-        webdriver_mgr.connect("com.example.app")
-        
-        # 自定义 ChromeDriver 端口（避免端口冲突）
-        webdriver_mgr = d.webdriver(chromedriver_port=9516)
-        webdriver_mgr.connect("com.example.app")
-        
-        # 使用 Selenium WebDriver 操作
-        webdriver_mgr.driver.get("https://www.example.com")
-        webdriver_mgr.driver.find_element(By.ID, "search").click()
-        
-        # 关闭连接
-        webdriver_mgr.close()
-        
-        Returns:
-            WebDriverManager: WebDriver 管理器实例
-        """
-        from ._webdriver import WebDriverManager
-        
-        # 使用端口作为缓存键，支持多端口实例
-        cache_key = f"_webdriver_{chromedriver_port}"
-        
-        if not hasattr(self, cache_key):
-            setattr(self, cache_key, WebDriverManager(self, chromedriver_port))
-        
-        return getattr(self, cache_key)
-    
-    def clear_webdriver_cache(self, chromedriver_port: Optional[int] = None):
-        """
-        清理 WebDriver 管理器缓存
-        
-        Args:
-            chromedriver_port: 指定要清理的端口，为 None 时清理所有
-        """
-        if chromedriver_port is not None:
-            cache_key = f"_webdriver_{chromedriver_port}"
-            if hasattr(self, cache_key):
-                webdriver_mgr = getattr(self, cache_key)
-                webdriver_mgr.close()  # 关闭连接
-                delattr(self, cache_key)
-        else:
-            # 清理所有 WebDriver 缓存
-            attrs_to_remove = []
-            for attr_name in dir(self):
-                if attr_name.startswith('_webdriver_'):
-                    webdriver_mgr = getattr(self, attr_name)
-                    webdriver_mgr.close()  # 关闭连接
-                    attrs_to_remove.append(attr_name)
-            
-            for attr_name in attrs_to_remove:
-                delattr(self, attr_name)
