@@ -208,37 +208,53 @@ class HdcWrapper:
     def stop_app(self, package_name: str):
         return self.shell(f"aa force-stop {package_name}")
 
-    def current_app(self) -> Tuple[str, str]:
-        """
-        Get the current foreground application information.
-
-        Returns:
-            Tuple[str, str]: A tuple contain the package_name andpage_name of the foreground application.
-                             If no foreground application is found, returns (None, None).
-        """
-
-        def __extract_info(output: str):
-            results = []
-
-            mission_blocks = re.findall(r'Mission ID #[\s\S]*?isKeepAlive: false\s*}', output)
-            if not mission_blocks:
-                return results
-
-            for block in mission_blocks:
-                if 'state #FOREGROUND' in block:
-                    bundle_name_match = re.search(r'bundle name \[(.*?)\]', block)
-                    main_name_match = re.search(r'main name \[(.*?)\]', block)
-                    if bundle_name_match and main_name_match:
-                        package_name = bundle_name_match.group(1)
-                        page_name = main_name_match.group(1)
-                        results.append((package_name, page_name))
-
-            return results
-
-        data: CommandResult = self.shell("aa dump -l")
-        output = data.output
-        results = __extract_info(output)
-        return results[0] if results else (None, None)
+    def current_app(self) -> Tuple[Optional[str], Optional[str]]:
+            """
+            Get the current foreground application information.
+            
+            Returns:
+                Tuple[Optional[str], Optional[str]]: (package_name, page_name) or (None, None)
+                
+            Examples:
+                >>> current_app()
+                ('cn.rayneo.mercury', 'cn.rayneo.mercury.SplashActivity')
+            """
+            data: CommandResult = self.shell("aa dump -l")
+            if not data or not data.output:
+                return (None, None)
+            
+            output = data.output
+            
+            # 找到所有 Mission 块，定位 FOREGROUND 状态的任务
+            # 使用正则匹配 Mission 块
+            mission_pattern = r'Mission ID #\d+(.*?)(?=Mission ID #\d+|$)'
+            missions = re.findall(mission_pattern, output, re.DOTALL)
+            
+            for mission in missions:
+                if 'state #FOREGROUND' in mission:
+                    # 方法1：从 mission name 中提取真实应用信息（最准确）
+                    mission_name_match = re.search(r'mission name #\[#([^\]]+)\]', mission)
+                    if mission_name_match:
+                        mission_name = mission_name_match.group(1)
+                        parts = mission_name.split(':')
+                        
+                        if len(parts) >= 3:
+                            # 格式: package:type:ability
+                            package_name = parts[0]      # cn.rayneo.mercury
+                            page_name = parts[2]         # cn.rayneo.mercury.SplashActivity
+                            return (package_name, page_name)
+                        elif len(parts) >= 1:
+                            return (parts[0], None)
+                    
+                    # 方法2：如果 mission name 解析失败，使用 bundle name 作为备选
+                    bundle_match = re.search(r'bundle name \[([^\]]+)\]', mission)
+                    main_match = re.search(r'main name \[([^\]]+)\]', mission)
+                    if bundle_match:
+                        return (bundle_match.group(1), main_match.group(1) if main_match else None)
+                    
+                    break
+            
+            return (None, None)
 
     def wakeup(self):
         self.shell("power-shell wakeup")

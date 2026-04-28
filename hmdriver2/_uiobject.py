@@ -1,40 +1,28 @@
 # -*- coding: utf-8 -*-
 
-import enum
 import time
-from typing import List, Union
+from typing import List, Optional, Union
 
 from . import logger
 from .utils import delay
 from ._client import HmClient
-from .exception import ElementNotFoundError
+from .exception import ElementNotFoundError, InvokeHypiumError
+from .match import (
+    MatchPattern,
+    is_selector_key,
+    on_args,
+    resolve_on_call,
+    FALLBACK_ON_ALTERNATE_NAME,
+)
 from .proto import ComponentData, ByData, HypiumResponse, Point, Bounds, ElementInfo
 
 
-class ByType(enum.Enum):
-    id = "id"
-    key = "key"
-    text = "text"
-    type = "type"
-    description = "description"
-    clickable = "clickable"
-    longClickable = "longClickable"
-    scrollable = "scrollable"
-    enabled = "enabled"
-    focused = "focused"
-    selected = "selected"
-    checked = "checked"
-    checkable = "checkable"
-    isBefore = "isBefore"
-    isAfter = "isAfter"
-
-    @classmethod
-    def verify(cls, value):
-        return any(value == item.value for item in cls)
-
-
 class UiObject:
+    # exists(retries, wait_time) fallbacks; see method docstring
     DEFAULT_TIMEOUT = 2
+    # uiautomator2: wait / wait_gone default, seconds
+    DEFAULT_WAIT_TIMEOUT = 20.0
+    _WAIT_POLL_INTERVAL = 0.1
 
     def __init__(self, client: HmClient, **kwargs) -> None:
         self._client = client
@@ -54,8 +42,45 @@ class UiObject:
 
     def __verify(self):
         for k, v in self._kwargs.items():
-            if not ByType.verify(k):
-                raise ReferenceError(f"{k} is not allowed.")
+            if not is_selector_key(k):
+                raise ReferenceError(
+                    f"{k} is not a supported selector. "
+                    f"See hmdriver2.match.RESOLVED_SELECTOR_KEY for uiautomator2-style textContains, textMatches, …"
+                )
+        if "id" in self._kwargs and "resourceId" in self._kwargs:
+            raise ReferenceError("use only one of `id` and `resourceId`")
+        if "type" in self._kwargs and "className" in self._kwargs:
+            raise ReferenceError("use only one of `type` and `className`")
+
+    def _invoke_on(self, on_name: str, value, pattern: Optional[MatchPattern], this: str = "On#seed") -> str:
+        last_err: Optional[Exception] = None
+        arg_lists: List[list] = [on_args(value, pattern)]
+        if pattern is not None:
+            arg_lists.append([value, str(pattern.name)])
+            arg_lists.append([value, pattern.name.lower()])
+        for args in arg_lists:
+            try:
+                resp: HypiumResponse = self._client.invoke(
+                    f"On.{on_name}", this=this, args=args
+                )
+                return resp.result
+            except InvokeHypiumError as e:
+                last_err = e
+                logger.debug("On.%s%r: %s", on_name, args, e)
+        if pattern is not None:
+            alt = FALLBACK_ON_ALTERNATE_NAME.get((on_name, int(pattern)))
+            if alt:
+                try:
+                    r = self._client.invoke(
+                        f"On.{alt}", this=this, args=[value]
+                    )
+                    return r.result
+                except InvokeHypiumError as e:
+                    last_err = e
+                    logger.debug("On.%s([%r]): %s", alt, value, e)
+        if last_err:
+            raise last_err
+        raise RuntimeError(f"On.{on_name} failed")
 
     @property
     def count(self) -> int:
@@ -68,6 +93,54 @@ class UiObject:
     def exists(self, retries: int = 2, wait_time=1) -> bool:
         obj = self.find_component(retries, wait_time)
         return True if obj else False
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        """
+        Block until a component matching this selector (and :attr:`index`) is found, or the timeout elapses.
+
+        Semantics are similar to uiautomator2's ``UiObject.wait()`` (timeout in **seconds**, returns ``bool``).
+
+        Args:
+            timeout: Maximum time to wait in seconds. Defaults to :data:`DEFAULT_WAIT_TIMEOUT`.
+
+        Returns:
+            True if a matching component appeared in time, False otherwise.
+        """
+        if timeout is None:
+            timeout = self.DEFAULT_WAIT_TIMEOUT
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            components = self.__find_components()
+            if components and self._index < len(components):
+                self.__set_component(components[self._index])
+                return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(self._WAIT_POLL_INTERVAL)
+
+    def wait_gone(self, timeout: Optional[float] = None) -> bool:
+        """
+        Block until this selector no longer matches (at least ``index + 1`` results), or the timeout elapses.
+
+        Similar to uiautomator2's ``UiObject.wait_gone()``. If the target is already absent, returns True
+        immediately.
+
+        Args:
+            timeout: Maximum time to wait in seconds. Defaults to :data:`DEFAULT_WAIT_TIMEOUT`.
+
+        Returns:
+            True if the element became absent (or was never present) before timeout, False if it is still
+            there when the wait ends.
+        """
+        if timeout is None:
+            timeout = self.DEFAULT_WAIT_TIMEOUT
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            if not self.exists(retries=1, wait_time=0):
+                return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(self._WAIT_POLL_INTERVAL)
 
     def __set_component(self, component: ComponentData):
         self._component = component
@@ -104,20 +177,29 @@ class UiObject:
 
         return components
 
+    def _by_data(self) -> ByData:
+        """Build the Hypium ``On``/``By`` handle for this selector (for e.g. :attr:`scroll`)."""
+        return self.__get_by()
+
     def __get_by(self) -> ByData:
+        this = "On#seed"
         for k, v in self._kwargs.items():
-            api = f"On.{k}"
-            this = "On#seed"
-            resp: HypiumResponse = self._client.invoke(api, this, args=[v])
-            this = resp.result
+            on_name, pat = resolve_on_call(k)
+            this = self._invoke_on(on_name, v, pat, this)
 
         if self._isBefore:
-            resp: HypiumResponse = self._client.invoke("On.isBefore", this="On#seed", args=[resp.result])
+            resp: HypiumResponse = self._client.invoke(
+                "On.isBefore", this="On#seed", args=[this]
+            )
+            this = resp.result
 
         if self._isAfter:
-            resp: HypiumResponse = self._client.invoke("On.isAfter", this="On#seed", args=[resp.result])
+            resp: HypiumResponse = self._client.invoke(
+                "On.isAfter", this="On#seed", args=[this]
+            )
+            this = resp.result
 
-        return ByData(resp.result)
+        return ByData(this)
 
     def __operate(self, api, args=[], retries: int = 2):
         if not self._component:
@@ -126,6 +208,12 @@ class UiObject:
 
         resp: HypiumResponse = self._client.invoke(api, this=self._component.value, args=args)
         return resp.result
+
+    @property
+    def scroll(self):
+        """uiautomator2-style list scroller: ``.vert`` / ``.horiz`` / ``.to`` / ``.toBeginning`` / ``.toEnd``."""
+        from ._scrollable import UiScroll
+        return UiScroll(self)
 
     @property
     def id(self) -> str:

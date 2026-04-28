@@ -42,14 +42,16 @@
   - 屏幕录屏
   - 手势操作（点击，滑动，输入，复杂手势）
 - 支持控件操作
-  - 控件查找（联合查找，模糊查找，相对查找，xpath查找）
+  - 控件查找（联合查找，**子串/正则/模糊** matching `uiautomator2`，相对查找，xpath）
+  - 等待出现 / 等待消失（`wait` / `wait_gone`，与 u2 习惯接近；`d(...)` 与 `d.xpath(...)` 均支持）
+  - 列表/滚动容器内 **scroll**（纵横向滚动、`scroll.to` 等，Hypium 优先、bounds 内滑动手势兜底）
   - 控件信息获取
   - 控件点击，长按，拖拽，缩放
   - 文本输入，清除
   - 获取控件树
 - 支持Toast获取
+- 纯 Python **后台 Watcher**（`d.watcher`：多规则轮询、自动点击 / 返回等，不依赖新协议）
 - UI Inspector
-- [TODO] 全场景弹窗处理
 - [TODO] 操作标记
 
 
@@ -73,12 +75,6 @@ export HDC_SERVER_PORT=7035
 ```bash
 pip3 install -U hmdriver2
 ```
-如果需要使用[屏幕录屏](#屏幕录屏) 功能，则需要安装额外依赖`opencv-python` 
-(由于`opencv-python`比较大，因此没有写入到主依赖中，按需安装)
-
-```bash
-pip3 install -U "hmdriver2[opencv-python]"
-```
 
 
 4. 接下来就可以愉快的进行脚本开发了 😊😊
@@ -92,8 +88,11 @@ print(d.device_info)
 
 d.start_app("com.kuaishou.hmapp")
 d(text="精选").click()
+d(textContains="同意").click_if_exists()  # 子串匹配，见「模糊子串与正则选择器」
+d.watcher("ad").when_xpath('//*[@text="跳过"]').click()
+d.watcher.start(interval=0.3)
 d.swipe(0.5, 0.8, 0.5, 0.4)
-...
+# d.watcher.stop()
 ```
 
 # UI inspector
@@ -158,18 +157,24 @@ unset HDC_SERVER_PORT
       - [复杂手势](#复杂手势)
   - [控件操作](#控件操作)
     - [常规选择器](#常规选择器)
-      - [控件查找](#控件查找)
-      - [控件信息](#控件信息)
-      - [控件数量](#控件数量)
-      - [控件点击](#控件点击)
-      - [控件双击](#控件双击)
-      - [控件长按](#控件长按)
-      - [控件拖拽](#控件拖拽)
-      - [控件缩放](#控件缩放)
-      - [控件输入](#控件输入)
-      - [文本清除](#文本清除)
+    - [模糊子串与正则选择器](#模糊子串与正则选择器)
+      - [MatchPattern 枚举](#matchpattern-枚举)
+    - [控件查找](#控件查找)
+    - [等待出现与等待消失](#等待出现与等待消失)
+    - [控件信息](#控件信息)
+    - [控件数量](#控件数量)
+    - [控件点击](#控件点击)
+    - [控件双击](#控件双击)
+    - [控件长按](#控件长按)
+    - [控件拖拽](#控件拖拽)
+    - [控件缩放](#控件缩放)
+    - [控件输入](#控件输入)
+    - [文本清除](#文本清除)
+    - [可滚动列表 scroll](#可滚动列表-scroll)
+    - [后台 Watcher](#后台-watcher)
     - [XPath选择器](#xpath选择器)
       - [xpath控件是否存在](#xpath控件是否存在)
+      - [xpath 等待出现与等待消失](#xpath-等待出现与等待消失)
       - [xpath控件点击](#xpath控件点击)
       - [xpath控件双击](#xpath控件双击)
       - [xpath控件长按](#xpath控件长按)
@@ -212,6 +217,28 @@ d.start_app("com.kuaishou.hmapp", "EntryAbility")
 `package_name`, `page_name`分别为包名和ability name，可以通过hdc命令获取：`hdc shell aa dump -l`
 
 不传`page_name`时，默认会使用main ability作为`page_name`
+
+#### 用软件名 / 显示名启动
+
+当你只知道应用名称（如「微信」「系统设置」），可以用包元数据里解析出的显示名 / `vendor` 等来匹配，再启动：
+
+```python
+# 按子串匹配显示名；匹配不到会抛 AppNameNotFoundError；多个命中会抛 AppNameAmbiguousError
+d.start_app_by_name("系统设置", match="contains", include_system_apps=True)
+
+# 与 force_start_app 一样：先回桌面、强停、再按名启动
+d.force_start_app_by_name("微信")
+
+# 先只解析包名（例如你想打日志 / 重试逻辑）
+pkg = d.find_package_by_display_name("微信", on_ambiguous="first")
+d.start_app(pkg)
+```
+
+**说明**：
+
+- 会遍历本机已安装包列表，并可能对每个包执行 `bm dump -n` 解析元数据，**可能较慢**；同一次 `Driver` 生命周期内会缓存已解析的显示名。
+- `match` 支持：`contains`（默认）、`exact`、`startswith`、`endswith`、`regex`。
+- `include_bundle_name=True`（默认）时，也允许用**包名子串**匹配到 `com.xxx`（例如只填 `kuaishou`）。
 
 ### 停止App
 ```python
@@ -342,10 +369,14 @@ d.set_display_rotation(DisplayRotation.ROTATION_180)
 ### Home
 ```python
 d.go_home()
+# 或（与 uiautomator2 式命名一致）
+d.press_home()
 ```
 ### 返回
 ```python
 d.go_back()
+# 或
+d.press_back()
 ```
 ### 亮屏
 ```python
@@ -363,12 +394,35 @@ d.unlock()
 ```
 
 ### Key Events
+
+**常用键**：无需手写枚举时可直接调 `Driver` 的封装方法（实际均为向设备发送 [KeyCode](https://github.com/codematrixer/hmdriver2/blob/master/hmdriver2/proto.py) 的快捷方式，仍走 HDC `uitest uiInput keyEvent` 与现有一致）：
+
+| 方法 | 说明 |
+| --- | --- |
+| `d.press_back()` / `d.press_home()` | 同 `go_back()` / `go_home()` |
+| `d.press_power()` | 电源键 |
+| `d.press_menu()` | 菜单键 |
+| `d.press_enter()` | 回车 |
+| `d.press_backspace()` | 退格（`DEL`） |
+| `d.press_delete()` | 向前删除（`FORWARD_DEL`） |
+| `d.volume_up()` / `d.volume_down()` / `d.volume_mute()` | 音量 + / - / 静音 |
+| `d.press_tab()` / `d.press_space()` / `d.press_escape()` | Tab、空格、Esc |
+| `d.page_up()` / `d.page_down()` | 翻页 |
+| `d.press_dpad_up()` … `d.press_dpad_center()` | 方向键与中心确认 |
+| `d.press_multitask()` | 多任务/最近任务（`VIRTUAL_MULTITASK`） |
+| `d.press_search()` | 查找（`FIND`） |
+| `d.press_brightness_up()` / `d.press_brightness_down()` | 亮度调节键 |
+
+**任意码**：其他按键仍用 `press_key`：
+
 ```python
 from hmdriver2.proto import KeyCode
 
 d.press_key(KeyCode.POWER)
+d.press_key(2017)  # 需要时也可传整数码
 ```
-详细的Key code请参考 [harmony key code](https://github.com/codematrixer/hmdriver2/blob/4d7bceaded947bd63d737de180064679ad4c77b8/hmdriver2/proto.py#L133)
+
+完整键值表见 [proto.py 中 KeyCode 枚举](https://github.com/codematrixer/hmdriver2/blob/master/hmdriver2/proto.py)。
 
 
 ### 执行 HDC 命令
@@ -408,6 +462,35 @@ d.screenshot(path)
 
 ```
 参数`path`表示截图保存在本地电脑的文件路径
+
+### 视觉定位（找图/找色）并点击
+
+需要安装 OpenCV 依赖（可选项）：
+
+```bash
+pip3 install -U "hmdriver2[opencv-python]"
+```
+
+#### 找图点击（模板匹配）
+
+```python
+# template_path 是你保存的“小图标/按钮”模板文件（png/jpg）
+ok = d.click_image(template_path="res/btn_ok.png", threshold=0.88)
+if not ok:
+    print("not found")
+```
+
+#### 找色点击（RGB 容差）
+
+```python
+# 找到第一个接近该颜色的像素并点击（rgb）
+d.click_color((255, 0, 0), tolerance=12)
+
+# 可限制在截图上的一个区域 (x1, y1, x2, y2)（截图像素坐标）
+d.click_color((0, 160, 255), tolerance=10, region=(100, 400, 600, 1200))
+```
+
+以上方法内部流程：先截图到本地临时文件 → 在截图像素坐标系里定位 → 映射到设备 `display_size` 坐标并点击。
 
 ### 屏幕录屏
 方式一
@@ -554,7 +637,7 @@ d.input_text("adbcdfg")
 - `isBefore`
 - `isAfter`
 
-Notes: 获取控件属性值可以配合 [UI inspector](https://github.com/codematrixer/ui-viewer) 工具查看
+Notes: 获取控件属性值可以配合 [UI inspector](https://github.com/codematrixer/ui-viewer) 工具查看。子串、正则、类名/资源 id 的模糊匹配见下节 [模糊子串与正则选择器](#模糊子串与正则选择器)。
 
 **普通定位**
 ```python
@@ -566,8 +649,6 @@ d(id="drag")
 d(type="Button", index=0)
 ```
 Notes：当同一界面有多个属性相同的元素时，`index`属性非常实用
-
-**模糊定位TODO**
 
 **组合定位**
 
@@ -586,6 +667,34 @@ d(text="showToast", isAfter=True)
 d(id="drag", isBefore=True)
 ``` 
 
+### 模糊子串与正则选择器
+
+在精确 `text` / `type` / `description` / `id` 等之外，可单独使用与 [uiautomator2](https://github.com/openatx/uiautomator2) 相近的 **Contains / Matches / 别名** 关键字。底层会优先调用 `On.xxx(value, MatchPattern)` 风格的两参数接口；若当前设备 uitest 版本不支持，会依次尝试字符串型 pattern、以及备用的**单参** `On` 方法名（如 `On.textContains` 等，见源码 `hmdriver2/match.py` 中 `FALLBACK_ON_ALTERNATE_NAME`）。
+
+| 能力 | 示例参数名 |
+|------|------------|
+| 文本子串、前缀、后缀、正则 | `textContains`，`textStartsWith`，`textEndsWith`，`textMatches` |
+| 描述 | `descriptionContains`…`descriptionMatches` 等 |
+| 类名/组件类型 | `className`（同 `type` 精确）, `classNameContains`, `classNameMatches`；`typeContains`, `typeMatches` |
+| 资源 id / key | `resourceId`（同 `id` 精确）, `resourceIdContains`, `resourceIdMatches`；`idContains`/`idMatches`；`keyContains`/`keyMatches` |
+
+`textMatches` 等**正则**参数传入**字符串**（如 `d(textMatches="^ok\\d+$")`）。不要同时传冲突组合（如 `id` 与 `resourceId` 同现、`type` 与 `className` 同现）——会 `ReferenceError`。
+
+**示例**
+
+```python
+from hmdriver2 import MatchPattern  # 需要引用枚举时（一般不必手写）
+
+d(textContains="登").click()
+d(textMatches=r"^\d+条$").click()
+d(resourceIdContains="entry", type="Button").click()
+d(classNameMatches="Text|Button", textContains="提").click()
+```
+
+#### MatchPattern 枚举
+
+定义见 `hmdriver2.match.MatchPattern`（同包可 `from hmdriver2 import MatchPattern`）。常见取值：`EQUALS`，`CONTAINS`，`STARTS_WITH`，`ENDS_WITH`，`REGEX` 等。若你设备上 Hypium 实际枚举与文档不一致，可在本仓库 `match.py` 中按真机调一次 `invoke` 后对齐，或只依赖上述关键字而不用显式 `MatchPattern`。
+
 #### 控件查找
 结合上面讲的控件选择器，就可以进行元素的查找
 ```python
@@ -597,6 +706,21 @@ d(text="tab_recrod", isAfter=True).exists()
 
 d(text="tab_recrod").find_component()
 # 当没找到返回None
+```
+
+#### 等待出现与等待消失
+
+与 uiautomator2 的 `wait` / `wait_gone` 类似：**超时时间单位为秒**，返回 `bool`。未传 `timeout` 时默认 **20 秒**（`UiObject.DEFAULT_WAIT_TIMEOUT`）。
+
+- `wait(timeout=20.0)`：在超时前若当前选择器能匹配到控件则返回 `True`（并缓存 `Component` 供后续点击等），否则 `False`。
+- `wait_gone(timeout=20.0)`：在超时前若**不再**匹配到（含从未出现）则 `True`；若超时仍存在则 `False`。
+
+```python
+if d(text="加载完成").wait(timeout=10.0):
+    d(text="进入首页").click()
+
+# 等蒙层/弹窗消失（请用能唯一描述该层的选择条件）
+d(type="Dialog").wait_gone(timeout=15.0)
 ```
 
 #### 控件信息
@@ -718,6 +842,45 @@ d(text="tab_recrod").input_text("abc")
 ```python
 d(text="tab_recrod").clear_text()
 ```
+
+#### 可滚动列表 scroll
+
+在**可滚动容器**的 `UiObject` 上通过 `.scroll` 使用，风格接近 uiautomator2 的 `scroll`：
+
+- 轴向：`scroll.vert` / `scroll.horiz` 的 `forward` / `backward`（`steps`, `speed`, `extent` 可调）、`fling`（快滑）。
+- 导航：`toBeginning` / `toEnd` 滚到顶/底；`to(max_swipes=20, **选择器)` 在容器内**向下**查找直到子项可匹配或次数用尽，返回 `bool`。
+- 实现：优先设备侧 `Component.scroll*` 等；若无对应 API，则在**控件 `bounds` 内**用 `Driver.swipe` 模拟滑动。
+
+```python
+lst = d(type="List", scrollable=True)   # 先能唯一定位到该列表容器
+if lst.scroll.to(text="某一行文案", type="ListItem", max_swipes=25):
+    d(text="某一行文案", type="ListItem").click()
+
+lst.scroll.vert.forward(steps=2, speed=2200)
+lst.scroll.toBeginning()
+lst.scroll.horiz.fling(speed=5000)
+```
+
+#### 后台 Watcher
+
+不增加设备协议，在 **PC 端**用守护线程**轮询**已注册规则：匹配则执行 `click` / `press_back` / 自定义回调。与主流程共享同一 `Driver` 连接；底层已通过 `HmClient` 的 **I/O 锁**串行化，避免多线程与 Hypium  socket 交错。规则按注册顺序、每轮**先命中先执行**一条。典型用途：主脚本跑用例时顺带关掉权限弹窗、营销页「跳过」等。
+
+```python
+d.watcher("ok").when(text="确定").click()
+d.watcher("skip").when_xpath('//Button[@text="跳过"]').click()
+d.watcher("b").when(text="暂无").press_back()
+d.watcher("c").when(type="Text").do(lambda dr: dr.go_back())
+
+d.watcher.start(interval=0.3)   # 轮询间隔，秒
+# ... 主流程 d.start_app / d(text=...).click() ...
+d.watcher.stop()
+d.watcher.remove("ok")
+d.watcher.clear()               # 移除全部规则
+```
+
+同名 `d.watcher("x")` 后注册会**覆盖**同名字规则。`when(...)` 与 u2 一样，参数与 `d(...)` 一致；`when_xpath` 使用 `d.xpath` 的 XML 与 [XPath选择器](#xpath选择器) 同套逻辑。
+
+**说明**：这是**轮询式**与 u2 在 Android 上基于 UiAutomator 的 watcher 有延迟和负载差异，适合弹窗/提示类；与设备事件型的 `d.toast_watcher` 用途不同。
 
 ### XPath选择器
 xpath选择器基于标准的xpath规范，也可以使用`//*[@属性="属性值"]`的样式（xpath lite）

@@ -3,7 +3,9 @@ import socket
 import json
 import time
 import os
+import sys
 import hashlib
+import threading
 import typing
 from typing import Optional
 from datetime import datetime
@@ -24,6 +26,9 @@ class HmClient:
     def __init__(self, serial: str):
         self.hdc = HdcWrapper(serial)
         self.sock = None
+        # Serialize all Hypium socket traffic (main thread vs background watcher, etc.)
+        self._io_lock = threading.RLock()
+        self._released = False
 
     @cached_property
     def local_port(self):
@@ -94,49 +99,51 @@ class HmClient:
         Raises:
         InvokeHypiumError: If the API call returns an exception in the response.
         """
+        return self._invoke_tracked(api, this, args)
 
-        request_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
-        params = {
-            "api": api,
-            "this": this,
-            "args": args,
-            "message_type": "hypium"
-        }
-
-        msg = {
-            "module": "com.ohos.devicetest.hypiumApiHelper",
-            "method": "callHypiumApi",
-            "params": params,
-            "request_id": request_id
-        }
-
-        self._send_msg(msg)
-        raw_data = self._recv_msg(decode=True)
-        data = HypiumResponse(**(json.loads(raw_data)))
-        if data.exception:
-            raise InvokeHypiumError(data.exception)
-        return data
+    def _invoke_tracked(self, api: str, this: str, args: typing.List) -> HypiumResponse:
+        with self._io_lock:
+            request_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
+            params = {
+                "api": api,
+                "this": this,
+                "args": args,
+                "message_type": "hypium"
+            }
+            msg = {
+                "module": "com.ohos.devicetest.hypiumApiHelper",
+                "method": "callHypiumApi",
+                "params": params,
+                "request_id": request_id
+            }
+            self._send_msg(msg)
+            raw_data = self._recv_msg(decode=True)
+            data = HypiumResponse(**(json.loads(raw_data)))
+            if data.exception:
+                raise InvokeHypiumError(data.exception)
+            return data
 
     def invoke_captures(self, api: str, args: typing.List = []) -> HypiumResponse:
-        request_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
-        params = {
-            "api": api,
-            "args": args
-        }
+        with self._io_lock:
+            request_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
+            params = {
+                "api": api,
+                "args": args
+            }
 
-        msg = {
-            "module": "com.ohos.devicetest.hypiumApiHelper",
-            "method": "Captures",
-            "params": params,
-            "request_id": request_id
-        }
+            msg = {
+                "module": "com.ohos.devicetest.hypiumApiHelper",
+                "method": "Captures",
+                "params": params,
+                "request_id": request_id
+            }
 
-        self._send_msg(msg)
-        raw_data = self._recv_msg(decode=True)
-        data = HypiumResponse(**(json.loads(raw_data)))
-        if data.exception:
-            raise InvokeCaptures(data.exception)
-        return data
+            self._send_msg(msg)
+            raw_data = self._recv_msg(decode=True)
+            data = HypiumResponse(**(json.loads(raw_data)))
+            if data.exception:
+                raise InvokeCaptures(data.exception)
+            return data
 
     def start(self):
         logger.info("Start HmClient connection")
@@ -147,14 +154,36 @@ class HmClient:
         self._create_hdriver()
 
     def release(self):
+        """
+        Close the socket and remove the local HDC port forward.
+
+        Idempotent: safe to call from :meth:`Driver.__del__` after an explicit
+        call. When the interpreter is shutting down (``sys.is_finalizing()``),
+        only the socket is closed—``hdc fport rm`` is skipped to avoid
+        ``subprocess`` during finalization (see ``can't create new thread at
+        interpreter shutdown`` on some Python builds).
+        """
+        if self._released:
+            return
+        self._released = True
+
         logger.info(f"Release {self.__class__.__name__} connection")
+
+        if getattr(sys, "is_finalizing", lambda: False)():
+            try:
+                if self.sock is not None:
+                    self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            logger.debug("release: interpreter finalizing, skipped fport rm")
+            return
+
         try:
-            if self.sock:
+            if self.sock is not None:
                 self.sock.close()
-                self.sock = None
-
+            self.sock = None
             self._rm_local_port()
-
         except Exception as e:
             logger.error(f"An error occurred: {e}")
 
