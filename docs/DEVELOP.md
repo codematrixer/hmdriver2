@@ -43,6 +43,27 @@
 {"result":"On#1"}
 ```
 
+### On.text (MatchPattern)
+
+Official `@ohos.UiTest` two-arg form: `On.text(txt, pattern?: MatchPattern)`.
+Python aliases (`textContains`, `textMatches`, …) map here — there is no `On.textContains`.
+
+`MatchPattern`: `0` EQUALS, `1` CONTAINS, `2` STARTS_WITH, `3` ENDS_WITH, `4` REG_EXP (API 18+), `5` REG_EXP_ICASE (API 18+).
+
+**send** (contains)
+```
+{"module":"com.ohos.devicetest.hypiumApiHelper","method":"callHypiumApi","params":{"api":"On.text","this":"On#seed","args":["精选",1],"message_type":"hypium"},"request_id":"20240829202019513472","client":"127.0.0.1"}
+```
+
+**send** (regex)
+```
+{"module":"com.ohos.devicetest.hypiumApiHelper","method":"callHypiumApi","params":{"api":"On.text","this":"On#seed","args":["^tab_.*",4],"message_type":"hypium"},"request_id":"20240829202019513472","client":"127.0.0.1"}
+```
+**recv**
+```
+{"result":"On#1"}
+```
+
 ### On.id
 ###  On.key
 ###  On.type
