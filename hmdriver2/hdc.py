@@ -49,6 +49,120 @@ def _build_hdc_prefix() -> str:
     return "hdc"
 
 
+# DisplayManagerService SA id. Huawei's recommended dump for fold-aware bounds:
+#   hidumper -s 4607 -a -a
+# See https://github.com/codematrixer/hmdriver2/issues/17
+_DMS_DISPLAY_SIZE_CMD = 'hidumper -s 4607 -a -a'
+_RS_DISPLAY_SIZE_CMD = 'hidumper -s RenderService -a screen'
+
+_DMS_BOUNDS_RE = re.compile(
+    r'(?<![\w])Bounds<L,\s*T,\s*W,\s*H>:\s*\d+,\s*\d+,\s*(\d+),\s*(\d+)'
+)
+_DMS_ACTIVE_MODES_RE = re.compile(
+    r'activeModes<id,\s*W,\s*H,\s*RS>:\s*\d+,\s*(\d+),\s*(\d+),\s*\d+'
+)
+_DMS_FOLD_STATUS_RE = re.compile(r'FoldStatus:\s*(\w+)')
+_RS_SCREEN_SPLIT_RE = re.compile(r'(?=screen\[\d+\]:)')
+_RS_POWER_RE = re.compile(r'powerstatus=(\w+)')
+_RS_ACTIVE_MODE_RE = re.compile(r'activeMode:\s*(\d+)x(\d+),\s*refreshrate=\d+')
+_RS_VIRTUAL_RE = re.compile(r'isvirtual\s*=\s*true', re.IGNORECASE)
+
+_RS_POWER_PRIORITY = {
+    'POWER_STATUS_ON': 0,
+    'POWER_STATUS_SUSPEND': 1,
+    'POWER_STATUS_OFF': 2,
+}
+
+
+def _parse_dms_display_size(data: str) -> Tuple[int, int]:
+    """Parse hidumper -s 4607 / DisplayManagerService output.
+
+    Huawei highlighted Bounds<L,T,W,H> as the current panel. When the dump
+    lists more than one Screen ID (inner + cover), FoldStatus selects the
+    live panel: FOLDED -> smaller cover, EXPANDED/HALF_FOLDED -> larger inner.
+    """
+    if not data:
+        return (0, 0)
+    if 'FoldStatus' not in data and 'activeModes' not in data and 'Bounds<' not in data:
+        return (0, 0)
+
+    fold_m = _DMS_FOLD_STATUS_RE.search(data)
+    fold_status = fold_m.group(1).upper() if fold_m else ''
+
+    sections = re.split(r'(?=Screen ID\s*:)', data)
+    sizes: List[Tuple[int, int]] = []
+    for section in sections:
+        bounds = _DMS_BOUNDS_RE.search(section)
+        if not bounds:
+            bounds = _DMS_ACTIVE_MODES_RE.search(section)
+        if bounds:
+            w, h = int(bounds.group(1)), int(bounds.group(2))
+            if w > 0 and h > 0:
+                sizes.append((w, h))
+
+    if not sizes:
+        return (0, 0)
+    if len(sizes) == 1:
+        return sizes[0]
+
+    # Multiple Screen ID blocks: do not take the first (often the stale inner).
+    if fold_status == 'FOLDED':
+        return min(sizes, key=lambda s: s[0] * s[1])
+    return max(sizes, key=lambda s: s[0] * s[1])
+
+
+def _parse_renderservice_display_size(data: str) -> Tuple[int, int]:
+    """Parse hidumper -s RenderService -a screen.
+
+    Foldables emit one screen[] block per panel, each with its own activeMode.
+    Prefer POWER_STATUS_ON, then SUSPEND (locked single panel). Skip virtual
+    screens. When every physical panel is OFF (locked foldable), there is no
+    live panel in this dump — return (0, 0) rather than a stale inner mode.
+    """
+    if not data or 'activeMode:' not in data:
+        return (0, 0)
+
+    screens: List[Tuple[int, int, int]] = []  # (priority, w, h)
+    for block in _RS_SCREEN_SPLIT_RE.split(data):
+        if _RS_VIRTUAL_RE.search(block):
+            continue
+        status_m = _RS_POWER_RE.search(block)
+        mode_m = _RS_ACTIVE_MODE_RE.search(block)
+        if not mode_m:
+            continue
+        w, h = int(mode_m.group(1)), int(mode_m.group(2))
+        if w <= 0 or h <= 0:
+            continue
+        status = status_m.group(1) if status_m else ''
+        priority = _RS_POWER_PRIORITY.get(status, 99)
+        screens.append((priority, w, h))
+
+    if not screens:
+        match = _RS_ACTIVE_MODE_RE.search(data)
+        if match:
+            return int(match.group(1)), int(match.group(2))
+        return (0, 0)
+
+    best = min(screens, key=lambda s: s[0])
+    if best[0] >= _RS_POWER_PRIORITY['POWER_STATUS_OFF'] and len(screens) > 1:
+        # Locked foldable: both cover and inner are OFF. Do not guess.
+        return (0, 0)
+    return (best[1], best[2])
+
+
+def parse_display_size(data: str) -> Tuple[int, int]:
+    """Extract (width, height) from a 4607 or RenderService hidumper dump.
+
+    DisplayManagerService (4607) is preferred: its Bounds / FoldStatus already
+    reflect the current fold configuration. RenderService is the fallback and
+    must pick the powered-on panel, not the first activeMode: match.
+    """
+    size = _parse_dms_display_size(data)
+    if size != (0, 0):
+        return size
+    return _parse_renderservice_display_size(data)
+
+
 def list_devices() -> List[str]:
     devices = []
     hdc_prefix = _build_hdc_prefix()
@@ -286,14 +400,19 @@ class HdcWrapper:
         return self.__split_text(data)
 
     def display_size(self) -> Tuple[int, int]:
-        data = self.shell("hidumper -s RenderService -a screen").output
-        match = re.search(r'activeMode:\s*(\d+)x(\d+),\s*refreshrate=\d+', data)
+        """Return the current physical display size (width, height).
 
-        if match:
-            w = int(match.group(1))
-            h = int(match.group(2))
-            return (w, h)
-        return (0, 0)
+        Prefer DisplayManagerService (SA 4607): Huawei's recommended dump for
+        foldables, because Bounds tracks the live / unfolded panel. Fall back
+        to RenderService and pick POWER_STATUS_ON rather than the first
+        activeMode: match (which is often a stale inner panel when folded).
+        """
+        data = self.shell(_DMS_DISPLAY_SIZE_CMD, error_raise=False).output
+        size = parse_display_size(data)
+        if size != (0, 0):
+            return size
+        data = self.shell(_RS_DISPLAY_SIZE_CMD, error_raise=False).output
+        return parse_display_size(data)
 
     def send_key(self, key_code: Union[KeyCode, int]) -> None:
         if isinstance(key_code, KeyCode):
