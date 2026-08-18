@@ -49,6 +49,38 @@ def _build_hdc_prefix() -> str:
     return "hdc"
 
 
+# Each mission ends at `isKeepAlive`. Do not require the dump's closing `}` —
+# that token belongs to `current mission lists:{ ... }`, so including it made
+# findall swallow every mission as one match (issue #52).
+_MISSION_BLOCK_RE = re.compile(r'Mission ID #[\s\S]*?isKeepAlive: false\s*')
+
+
+def _is_foreground_mission(block: str) -> bool:
+    """True if the mission is in FOREGROUND (ability or app state)."""
+    return 'state #FOREGROUND' in block or 'app state #FOREGROUND' in block
+
+
+def _parse_current_app(output: str) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Parse `aa dump -l` output and return the foreground (package, ability).
+
+    When several missions match, prefer FOREGROUND over BACKGROUND (issue #42).
+    """
+    if not output:
+        return (None, None)
+
+    foreground = []
+    for block in _MISSION_BLOCK_RE.findall(output):
+        if not _is_foreground_mission(block):
+            continue
+        bundle_name_match = re.search(r'bundle name \[(.*?)\]', block)
+        main_name_match = re.search(r'main name \[(.*?)\]', block)
+        if bundle_name_match and main_name_match:
+            foreground.append((bundle_name_match.group(1), main_name_match.group(1)))
+
+    return foreground[0] if foreground else (None, None)
+
+
 def list_devices() -> List[str]:
     devices = []
     hdc_prefix = _build_hdc_prefix()
@@ -216,29 +248,8 @@ class HdcWrapper:
             Tuple[str, str]: A tuple contain the package_name andpage_name of the foreground application.
                              If no foreground application is found, returns (None, None).
         """
-
-        def __extract_info(output: str):
-            results = []
-
-            mission_blocks = re.findall(r'Mission ID #[\s\S]*?isKeepAlive: false\s*}', output)
-            if not mission_blocks:
-                return results
-
-            for block in mission_blocks:
-                if 'state #FOREGROUND' in block:
-                    bundle_name_match = re.search(r'bundle name \[(.*?)\]', block)
-                    main_name_match = re.search(r'main name \[(.*?)\]', block)
-                    if bundle_name_match and main_name_match:
-                        package_name = bundle_name_match.group(1)
-                        page_name = main_name_match.group(1)
-                        results.append((package_name, page_name))
-
-            return results
-
         data: CommandResult = self.shell("aa dump -l")
-        output = data.output
-        results = __extract_info(output)
-        return results[0] if results else (None, None)
+        return _parse_current_app(data.output)
 
     def wakeup(self):
         self.shell("power-shell wakeup")
