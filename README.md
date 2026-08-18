@@ -553,6 +553,11 @@ d.input_text("adbcdfg")
 - `checkable`
 - `isBefore`
 - `isAfter`
+- 模糊 / 正则别名（映射到官方 `On.*(value, MatchPattern)`，不是虚构的 `On.textContains`）
+  - `textContains` / `textStartsWith` / `textEndsWith` / `textMatches` / `textMatchesIcase`
+  - `descriptionContains` / `descriptionStartsWith` / `descriptionEndsWith` / `descriptionMatches` / `descriptionMatchesIcase`
+  - `idContains` / `idStartsWith` / `idEndsWith` / `idMatches` / `idMatchesIcase`（`On.id` 两参数形式，API 18+）
+  - `typeContains` / `typeStartsWith` / `typeEndsWith` / `typeMatches` / `typeMatchesIcase`（`On.type` 两参数形式，API 18+）
 
 Notes: 获取控件属性值可以配合 [UI inspector](https://github.com/codematrixer/ui-viewer) 工具查看
 
@@ -567,7 +572,22 @@ d(type="Button", index=0)
 ```
 Notes：当同一界面有多个属性相同的元素时，`index`属性非常实用
 
-**模糊定位TODO**
+**模糊定位 / 正则定位**
+
+底层调用鸿蒙 uitest 官方接口 `On.text(txt, pattern?: MatchPattern)`、`On.description(...)` 等（`@ohos.UiTest` / `@kit.TestKit` MatchPattern），**不会**调用不存在的 `On.textContains`。
+
+`MatchPattern` 取值：`EQUALS=0`（默认精确）、`CONTAINS=1`、`STARTS_WITH=2`、`ENDS_WITH=3`、`REG_EXP=4`（API 18+）、`REG_EXP_ICASE=5`（API 18+）。
+
+```python
+d(textContains="tab")              # On.text("tab", CONTAINS)
+d(textStartsWith="tab")            # On.text("tab", STARTS_WITH)
+d(textEndsWith="recrod")           # On.text("recrod", ENDS_WITH)
+d(textMatches=r"^tab_.*")          # On.text("^tab_.*", REG_EXP)
+d(descriptionContains="icon")
+d(type="Button", textContains="Toast")
+```
+
+不要同时传会落到同一个 `On.*` 的冲突条件（如 `text` 与 `textContains`），会抛出 `ReferenceError`。
 
 **组合定位**
 
