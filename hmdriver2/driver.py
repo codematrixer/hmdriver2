@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+import atexit
 import json
 import uuid
 import re
@@ -47,8 +48,10 @@ class Driver:
         self.serial = serial
         self._client = HmClient(self.serial)
         self.hdc = self._client.hdc
+        self._closed = False
         self._init_hmclient()
         self._initialized = True  # Mark the instance as initialized
+        atexit.register(self.close)
         del self._serial_for_init  # Clean up temporary attribute
 
     @classmethod
@@ -71,10 +74,47 @@ class Driver:
 
         return UiObject(self._client, **kwargs)
 
-    def __del__(self):
-        Driver._instance.clear()
-        if hasattr(self, '_client') and self._client:
+    def _unregister_singleton_if_self(self) -> None:
+        """Drop this serial from the singleton map only when the slot is us."""
+        serial = getattr(self, "serial", None)
+        if serial is None:
+            return
+        if Driver._instance.get(serial) is self:
+            Driver._instance.pop(serial, None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def close(self) -> None:
+        """Release the Hypium socket and ``hdc fport`` mapping.
+
+        Idempotent. Call this (or use ``with Driver()`` / ``stop()``) so the
+        forwarded local port is freed before the next run. ``__del__`` alone
+        is not reliable; ``atexit`` also invokes this on process exit.
+        """
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        try:
+            atexit.unregister(self.close)
+        except Exception:
+            pass
+        if hasattr(self, "_client") and self._client:
             self._client.release()
+        self._unregister_singleton_if_self()
+
+    def stop(self) -> None:
+        """Alias for :meth:`close`."""
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _init_hmclient(self):
         self._client.start()
