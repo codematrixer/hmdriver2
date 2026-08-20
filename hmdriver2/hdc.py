@@ -5,6 +5,7 @@ import uuid
 import shlex
 import re
 import os
+import signal
 import subprocess
 from typing import Union, List, Dict, Tuple, Optional
 
@@ -28,14 +29,27 @@ def _execute_command(cmdargs: Union[str, List[str]],
 
     logger.debug(cmdline)
     try:
-        process = subprocess.Popen(cmdline, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, shell=True)
+        popen_kwargs = dict(
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=True,
+        )
+        # Isolate timed commands so a hung hdc child (fport rm) can be killed
+        # without waiting for grandchildren after the shell exits.
+        if timeout is not None:
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(
+                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                popen_kwargs["start_new_session"] = True
+
+        process = subprocess.Popen(cmdline, **popen_kwargs)
         try:
             output, error = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            process.kill()
+            _kill_process_group(process)
             try:
-                process.communicate()
+                process.communicate(timeout=1)
             except Exception:
                 pass
             return CommandResult("", "timeout expired", -1)
@@ -50,6 +64,19 @@ def _execute_command(cmdargs: Union[str, List[str]],
         return CommandResult(output, error, exit_code)
     except Exception as e:
         return CommandResult("", str(e), -1)
+
+
+def _kill_process_group(process: subprocess.Popen) -> None:
+    try:
+        if os.name == "nt":
+            process.kill()
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except Exception:
+        try:
+            process.kill()
+        except Exception:
+            pass
 
 
 def _build_hdc_prefix() -> str:
