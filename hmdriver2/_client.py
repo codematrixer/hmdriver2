@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
+import atexit
 import socket
 import json
+import sys
 import time
 import os
 import hashlib
 import typing
 from typing import Optional
 from datetime import datetime
-from functools import cached_property
 
 from . import logger
 from .hdc import HdcWrapper
@@ -24,17 +25,40 @@ class HmClient:
     def __init__(self, serial: str):
         self.hdc = HdcWrapper(serial)
         self.sock = None
+        self._local_port = None
+        self._released = False
+        self._atexit_registered = False
 
-    @cached_property
+    @property
     def local_port(self):
-        fports = self.hdc.list_fport()
-        logger.debug(fports) if fports else None
+        if self._local_port is None:
+            fports = self.hdc.list_fport()
+            logger.debug(fports) if fports else None
+            self._local_port = self.hdc.forward_port(UITEST_SERVICE_PORT)
+            self._register_atexit()
+        return self._local_port
 
-        return self.hdc.forward_port(UITEST_SERVICE_PORT)
+    def _register_atexit(self):
+        if self._atexit_registered:
+            return
+        atexit.register(self.release)
+        self._atexit_registered = True
 
     def _rm_local_port(self):
+        """Remove the HDC forward opened by this client.
+
+        Must not read :attr:`local_port` when it was never allocated: that
+        property opens a new ``hdc fport`` and would leak another mapping.
+        """
+        port = self._local_port
+        if not port:
+            logger.debug("rm fport skipped: no local port allocated")
+            return
         logger.debug("rm fport local port")
-        self.hdc.rm_forward(self.local_port, UITEST_SERVICE_PORT)
+        try:
+            self.hdc.rm_forward(port, UITEST_SERVICE_PORT)
+        finally:
+            self._local_port = None
 
     def _connect_sock(self):
         """Create socket and connect to the uiTEST server."""
@@ -140,23 +164,57 @@ class HmClient:
 
     def start(self):
         logger.info("Start HmClient connection")
+        self._released = False
         _UITestService(self.hdc).init()
 
         self._connect_sock()
 
         self._create_hdriver()
 
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.release()
+
     def release(self):
+        """Close the socket and remove the local HDC port forward.
+
+        Idempotent. Safe from ``Driver.close``, ``__exit__``, ``atexit``, and
+        ``__del__``. During interpreter finalization, ``hdc fport rm`` is
+        skipped (subprocess is unsafe then); atexit / explicit close run
+        earlier so the forward is still removed on a normal exit.
+        """
+        if self._released:
+            return
+        self._released = True
+
         logger.info(f"Release {self.__class__.__name__} connection")
+
         try:
             if self.sock:
+                try:
+                    self.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
                 self.sock.close()
                 self.sock = None
 
-            self._rm_local_port()
+            if getattr(sys, "is_finalizing", lambda: False)():
+                logger.debug("release: interpreter finalizing, skipped fport rm")
+                return
 
+            self._rm_local_port()
         except Exception as e:
             logger.error(f"An error occurred: {e}")
+        finally:
+            if self._atexit_registered:
+                try:
+                    atexit.unregister(self.release)
+                except Exception:
+                    pass
+                self._atexit_registered = False
 
     def _create_hdriver(self) -> DriverData:
         logger.debug("Create uitest driver")

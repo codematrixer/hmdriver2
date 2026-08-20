@@ -14,7 +14,13 @@ from .proto import CommandResult, KeyCode
 from .exception import HdcError, DeviceNotFoundError
 
 
-def _execute_command(cmdargs: Union[str, List[str]]) -> CommandResult:
+# hdc fport rm can block indefinitely (issues #47, #54). Bound teardown so
+# driver close / atexit can finish and the local port is eligible for reuse.
+FPORT_RM_TIMEOUT = 5
+
+
+def _execute_command(cmdargs: Union[str, List[str]],
+                     timeout: Optional[float] = None) -> CommandResult:
     if isinstance(cmdargs, (list, tuple)):
         cmdline: str = ' '.join(list(map(shlex.quote, cmdargs)))
     elif isinstance(cmdargs, str):
@@ -24,7 +30,16 @@ def _execute_command(cmdargs: Union[str, List[str]]) -> CommandResult:
     try:
         process = subprocess.Popen(cmdline, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, shell=True)
-        output, error = process.communicate()
+        try:
+            output, error = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.communicate()
+            except Exception:
+                pass
+            return CommandResult("", "timeout expired", -1)
+
         output = output.decode('utf-8')
         error = error.decode('utf-8')
         exit_code = process.returncode
@@ -86,7 +101,9 @@ class HdcWrapper:
         return lport
 
     def rm_forward(self, lport: int, rport: int) -> int:
-        result = _execute_command(f"{self.hdc_prefix} -t {self.serial} fport rm tcp:{lport} tcp:{rport}")
+        result = _execute_command(
+            f"{self.hdc_prefix} -t {self.serial} fport rm tcp:{lport} tcp:{rport}",
+            timeout=FPORT_RM_TIMEOUT)
         if result.exit_code != 0:
             raise HdcError("HDC rm forward error", result.error)
         return lport
