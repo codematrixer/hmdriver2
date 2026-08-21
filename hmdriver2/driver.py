@@ -188,7 +188,7 @@ class Driver:
                 try:
                     is_launcher_ability = False
                     skills = ability_info['skills']
-                    if len(skills) > 0 or "action.system.home" in skills[0]["actions"]:
+                    if len(skills) > 0 and "action.system.home" in (skills[0].get("actions") or []):
                         is_launcher_ability = True
                     icon_ability_info = {
                         "name": ability_info["name"],
