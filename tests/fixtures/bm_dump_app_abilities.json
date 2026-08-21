@@ -1,0 +1,52 @@
+{
+  "appId": "com.samples.test.uitest_test_signature",
+  "compatibleVersion": 40100011,
+  "cpuAbi": "arm64-v8a",
+  "hapModuleInfos": [
+    {
+      "mainAbility": "EntryAbility",
+      "moduleName": "entry",
+      "abilityInfos": [
+        {
+          "name": "EmptySkillsAbility",
+          "moduleName": "entry",
+          "skills": []
+        },
+        {
+          "name": "ShareAbility",
+          "moduleName": "entry",
+          "skills": [
+            {
+              "actions": ["ohos.want.action.sendData"],
+              "entities": ["entity.system.default"]
+            }
+          ]
+        },
+        {
+          "name": "NoActionsAbility",
+          "moduleName": "entry",
+          "skills": [
+            {
+              "entities": ["entity.system.default"]
+            }
+          ]
+        },
+        {
+          "name": "EntryAbility",
+          "moduleName": "entry",
+          "skills": [
+            {
+              "actions": ["action.system.home"],
+              "entities": ["entity.system.home"]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "mainEntry": "entry",
+  "name": "com.samples.test.uitest",
+  "vendor": "samples",
+  "versionCode": 1000000,
+  "versionName": "1.0.0"
+}
